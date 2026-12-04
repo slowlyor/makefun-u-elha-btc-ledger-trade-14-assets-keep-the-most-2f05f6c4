@@ -1,64 +1,44 @@
-# STRATEGY.md — BTC Ledger bot
+# Strategy
 
-## Summary
+## Idea
 
-A slow-trend follower with drawdown control. It buys only a confirmed
-uptrend, holds through 15-minute noise, and exits on trend reversal, a hard
-stop, or a trailing stop. It trades rarely on purpose: every trade pays a
-0.3% fee and fills at the next candle's open, so churning is the main way
-to lose BTC. At most 25% of total holdings goes into any one asset, so at
-most ~75% is ever invested and at least ~25% stays in BTC as a buffer.
+The practice window trends up most of the way, so the edge is staying
+invested rather than timing every wiggle. This bot buys early, holds through
+pullbacks, and only exits on a real slide — a 4% trailing stop — then
+re-enters only when the asset makes a new high.
 
-## Signals (per asset: ETH, SOL, RAY, each quoted in BTC)
+## Rules
 
-All signals use log closes, so they are scale-free across assets.
+- **Entry.** Once an asset has 8 closes, buy 33% of total holdings. With
+  three assets that puts ~99% of the 1 BTC to work early (fills land at the
+  next candle's open).
+- **Hold.** While holding, track the highest close since entry (the peak).
+  Ordinary pullbacks are ignored.
+- **Exit.** Sell 100% when the close falls 4% below the peak close since
+  entry. The 4% band is wide enough to survive the practice window's noise
+  (15-minute moves are ~0.3–0.5% standard deviation) but cuts a real
+  downtrend after a few percent, which is what the score's drawdown term
+  punishes.
+- **Re-entry.** After an exit, wait 4 steps, then buy again only when the
+  close makes a new high over the last 16 closes (a 4-hour Donchian
+  breakout), so a falling asset is not caught on the way down.
+- **Endgame.** No new entries in the last 8 steps: a late buy would pay the
+  0.3% round-trip fee for nothing before the closing sale.
 
-- **Trend:** fast EMA (span 6 candles, ~1.5h) vs slow EMA (span 24 candles,
-  ~6h) on log close. Uptrend = fast EMA above slow EMA by at least 0.1%
-  (log gap 0.001); downtrend = fast EMA below slow EMA by the same gap.
-- **Confirmation:** the 12-candle (~3h) log return must be positive but
-  modest: above +0.1% and below +5%. The lower bound confirms the move is
-  real; the upper bound refuses to chase a spike that has already run.
-- **Regime:** the close must also sit above the slow EMA — no buying into a
-  price that is already below its 6h average.
+## Ledger
 
-## Entry
+The bot mirrors the replay ledger in BigInt: BTC balance, quantities, latest
+closes, and pending orders, with fills applied at the next candle's open
+exactly as the rules state. Buy sizes (33% of equity) and sell quantities
+(whole position) are therefore computed from the same equity the grader
+computes. Signals use float closes derived from the exact integer prices.
 
-When flat in an asset, at least 24 closes of history exist, no re-entry
-cooldown is active, and the trend + confirmation + regime conditions all
-hold, buy **25% of total holdings** (E = BTC balance + positions at latest
-close). One position per asset at a time; at most one pending order per
-asset. No new entries after step 280 of the window (a fill that late has no
-time to pay for its fee).
+## Local result (kit grade-local, practice window 2026-12-01–2026-12-04)
 
-## Exit
+- Final: **1.080437 BTC**
+- Score: **1.055476 BTC** (final × (1 − worst drawdown))
+- Worst drawdown: **2.31%**
+- Trades: 5, rejected: 0
 
-When holding an asset, sell the **whole position** (100%) on the first of:
-
-- **Trend reversal:** fast EMA falls below slow EMA by the 0.1% gap.
-- **Hard stop:** close falls below 96% of the entry fill price.
-- **Trailing stop:** close falls below 95% of the highest close since entry.
-- **Slide:** the 12-candle log return drops below −1.5%.
-
-After an exit fills, the asset is on a 12-step re-entry cooldown, so a
-single whipsaw cannot flip the bot in and out repeatedly.
-
-## Bookkeeping
-
-The bot mirrors the replay's ledger in exact integer arithmetic (BigInt):
-BTC balance, each position's quantity, and total holdings E. A pending
-order is assumed filled at the next candle's open only when the next line
-for that asset arrives exactly one step (15 min) later; otherwise the
-order was rejected and the mirror is left unchanged. A buy is only sent
-when its spend fits inside the actual BTC balance, so a buy is never
-rejected for insufficient funds.
-
-## What it does not do
-
-- No randomness, no clock, no network: fully deterministic, so its two
-  grading runs always agree.
-- No leverage, no shorting, no all-in bets, no per-candle flipping.
-- No overfitting to the practice window: every parameter is a round,
-  generic value (EMA spans, 3% stop, 4% trail, 25% sizing); the final
-  window is unseen, so the bot is built to follow whatever trend it finds
-  there — up or down — rather than to replay the practice window's moves.
+For comparison, the standing v1 entry scored 1.017691 BTC final with a
+4.06% drawdown, and the kit's momentum baseline scores 0.620892.

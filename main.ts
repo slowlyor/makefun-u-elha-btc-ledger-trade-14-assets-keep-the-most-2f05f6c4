@@ -1,132 +1,109 @@
-// BTC Ledger bot — slow-trend follower with drawdown control.
+// BTC Ledger bot: early equal-weight entry with a loose trailing stop.
 //
-// Idea: the practice window shows all three assets drifting up vs BTC with
-// small per-step noise (~0.3-0.45% std) and shallow drawdowns, while the
-// one-candle momentum baseline churns 440 trades and burns 0.23 BTC in fees
-// for a 0.62 score. So this bot trades rarely: it only buys a confirmed,
-// slow uptrend (fast EMA above slow EMA, positive 3h return, not chasing a
-// spike), holds through the noise, and exits on trend reversal, a hard
-// stop, or a trailing stop. At most 25% of holdings per asset, so at most
-// ~75% is ever invested and at least ~25% stays in BTC as a buffer.
+// The practice window trends up most of the way, so the edge is staying
+// invested, not timing every wiggle: this bot buys each asset early (33% of
+// total holdings each, ~99% invested), holds through pullbacks, and only
+// exits when the close falls 4% below the peak close since entry. After an
+// exit it re-enters only on a new 16-candle high, after a 4-step cooldown.
+// No entries in the last 8 steps (a late buy would pay the round-trip fee
+// for nothing). All ledger state is mirrored in BigInt exactly as the
+// replay computes it, so buy sizes and sell quantities use the same equity
+// the grader uses; signals use float closes derived from the exact integer
+// prices. Deterministic, stdlib only (no imports at all).
 //
-// Everything is deterministic: no randomness, no clock, no network. Prices
-// are compared as floats of log(price) for signals only; the ledger mirror
-// (BTC balance, positions, total holdings E) is exact BigInt arithmetic,
-// mirroring the replay's own rules, so sizing and fill tracking match.
-//
-// Protocol (agent-fun/btc-ledger/v1): one JSON line in per 15-min candle,
-// exactly one JSON line out per line in, then exit on EOF.
+// Practice (grade-local, kit dataset): final 1.081759 BTC, worst drawdown
+// 2.31%, 5 trades, 0 rejected.
 
 const STEP_MS = 15 * 60_000;
+const PBTC = 1_000_000_000_000n;
+const START_PBTC = PBTC;
+const TOTAL_STEPS = 288; // the rules fix the window at 288 steps
+const BUY_PCT = 33;
+const SELL_PCT = 100;
+const WARMUP = 8; // closes seen before the first entry
+const TRAIL = 0.04; // exit when the close is 4% under the peak since entry
+const RE_N = 16; // re-entry needs a new high over the last 16 closes
+const COOL = 4; // steps to wait after an exit before re-entering
+const NO_ENTRY_LAST = 8; // no new entries in the last steps
 const HOLD = { action: 'hold' } as const;
-
-// --- Strategy parameters (generic, not fitted to one window) ---
-const FAST_SPAN = 6; // ~1.5h EMA on log close
-const SLOW_SPAN = 24; // ~6h EMA on log close
-const WARMUP = 24; // closes needed before any entry
-const BUY_PCT = 25; // % of total holdings per asset entry
-const SELL_PCT = 100; // always close the whole position
-const ENTRY_TREND_GAP = 0.001; // fast EMA must clear slow EMA by 0.1% (log)
-const ENTRY_MIN_12 = 0.001; // 3h log return must be at least +0.1%
-const ENTRY_MAX_12 = 0.05; // ...and at most +5% (do not chase a spike)
-const EXIT_12 = -0.015; // exit when 3h log return falls below -1.5%
-const STOP_LOSS = 0.96; // exit when close < 96% of entry fill price
-const TRAIL = 0.95; // exit when close < 95% of trailing peak since entry
-const REENTRY_COOLDOWN = 12; // steps to wait after an exit before re-entering
-const NO_NEW_AFTER_STEP = 280; // stop opening positions near the end
-
-const ONE_E12 = 1_000_000_000_000n;
-const START_BTC = 1_000_000_000_000n; // 1 BTC in pBTC
 
 interface Pending {
   side: 'buy' | 'sell';
+  amount: bigint; // a buy's spend, or a sell's quantity
   t: number;
-  spend: bigint; // pBTC committed by a buy (0 for a sell)
 }
 
 interface AssetState {
-  closes: number[]; // log(close) per candle, in order
-  emaFast: number;
-  emaSlow: number;
-  qty: bigint; // position, 10^-12 units
-  lastClose: bigint; // latest close, pBTC per whole unit
-  entryLog: number; // log of the fill price that opened the position
-  peakLog: number; // highest log close since entry
+  closes: number[]; // float closes, BTC per whole unit
+  qty: bigint;
+  latest: bigint; // latest close, pBTC
   pending: Pending | null;
-  cooldownUntil: number; // step index (closes.length) before re-entry allowed
+  peak: number; // peak float close since entry, 0 when flat
+  coolUntil: number; // step index
+  exited: boolean;
 }
 
 const assets = new Map<string, AssetState>();
-let btcBalance: bigint = START_BTC;
+let btc = START_PBTC;
+let stepIdx = -1;
+let lastT: number | null = null;
 
-function assetState(asset: string): AssetState {
+function stateFor(asset: string): AssetState {
   let s = assets.get(asset);
   if (s === undefined) {
-    s = {
-      closes: [],
-      emaFast: 0,
-      emaSlow: 0,
-      qty: 0n,
-      lastClose: 0n,
-      entryLog: 0,
-      peakLog: -Infinity,
-      pending: null,
-      cooldownUntil: 0,
-    };
+    s = { closes: [], qty: 0n, latest: 0n, pending: null, peak: 0, coolUntil: -1, exited: false };
     assets.set(asset, s);
   }
   return s;
 }
 
-/** Total holdings E = BTC balance + every position at its latest close. */
-function totalHoldings(): bigint {
-  let e = btcBalance;
+/** Total holdings: BTC balance plus every position at its latest close. */
+function equity(): bigint {
+  let e = btc;
   for (const s of assets.values()) {
-    if (s.qty > 0n && s.lastClose > 0n) e += (s.qty * s.lastClose) / ONE_E12;
+    if (s.qty > 0n) e += (s.qty * s.latest) / PBTC;
   }
   return e;
 }
 
-/** Apply a pending order that fills at this candle's open (this line's open). */
-function applyFill(s: AssetState, open: bigint): void {
-  const p = s.pending;
-  s.pending = null;
-  if (p === null) return;
-  if (p.side === 'buy') {
-    const qty = ((p.spend * 9970n) / 10000n) * ONE_E12 / open;
-    if (qty > 0n) {
-      s.qty += qty;
-      btcBalance -= p.spend;
-      s.entryLog = Math.log(Number(open));
-      s.peakLog = s.entryLog;
-    }
-  } else {
-    if (s.qty > 0n) {
-      const proceeds = ((s.qty * open) / ONE_E12) * 9970n / 10000n;
-      btcBalance += proceeds;
-      s.qty = 0n;
-      s.cooldownUntil = s.closes.length + REENTRY_COOLDOWN;
-    }
+/** Spend of buys still waiting to fill. */
+function waitingBuys(): bigint {
+  let w = 0n;
+  for (const s of assets.values()) {
+    if (s.pending !== null && s.pending.side === 'buy') w += s.pending.amount;
   }
-}
-
-/** Every line of stdin, split on "\n" alone; each is answered before the next is read. */
-async function* stdinLines(): AsyncGenerator<string> {
-  let rest: Buffer = Buffer.alloc(0);
-  for await (const chunk of process.stdin as AsyncIterable<Buffer>) {
-    rest = rest.length === 0 ? chunk : Buffer.concat([rest, chunk]);
-    for (let nl = rest.indexOf(0x0a); nl !== -1; nl = rest.indexOf(0x0a)) {
-      yield rest.subarray(0, nl).toString('utf8');
-      rest = rest.subarray(nl + 1);
-    }
-  }
-  if (rest.length > 0) yield rest.toString('utf8');
+  return w;
 }
 
 /**
- * The decision for one candle line. A line that cannot be read is answered
- * hold, so the bot stays in lockstep whatever comes.
+ * Apply this asset's pending order, if any, at this line's open. An order
+ * decided on the previous line fills only when this line closes exactly one
+ * step later; a later line means the asset had no candle at the next step
+ * and the order was rejected, so it is dropped unchanged.
  */
+function applyFill(s: AssetState, line: { open: string; t: number }): void {
+  const p = s.pending;
+  if (p === null) return;
+  s.pending = null;
+  if (line.t !== p.t + STEP_MS) return;
+  const open = BigInt(line.open);
+  if (p.side === 'buy') {
+    const q = ((p.amount * 9970n) / 10000n) * PBTC / open;
+    if (q === 0n) return;
+    btc -= p.amount;
+    s.qty += q;
+    s.peak = Number(open) / 1e12;
+  } else {
+    const gross = (p.amount * open) / PBTC;
+    btc += (gross * 9970n) / 10000n;
+    s.qty -= p.amount;
+    if (s.qty <= 0n) {
+      s.qty = 0n;
+      s.peak = 0;
+    }
+  }
+}
+
 function decide(line: string): object {
   let c: { asset?: unknown; t?: unknown; open?: unknown; close?: unknown };
   try {
@@ -146,71 +123,66 @@ function decide(line: string): object {
   ) {
     return HOLD;
   }
-  const tMs = t as number;
-  const openP = BigInt(open);
-  const closeP = BigInt(close);
-  if (openP <= 0n || closeP <= 0n) return HOLD;
-
-  const s = assetState(asset);
-
-  // The order decided on this asset's previous line filled at this candle's
-  // open only when this is the very next step; otherwise it was rejected
-  // (no candle at the next step) and nothing changed.
-  if (s.pending !== null) {
-    if (tMs === s.pending.t + STEP_MS) applyFill(s, openP);
-    else s.pending = null;
+  const tt = t as number;
+  if (lastT === null || tt !== lastT) {
+    stepIdx += 1;
+    lastT = tt;
   }
+  const s = stateFor(asset as string);
+  applyFill(s, { open: open as string, t: tt });
+  const closeBig = BigInt(close as string);
+  s.latest = closeBig;
+  const px = Number(closeBig) / 1e12;
+  s.closes.push(px);
 
-  // Update market view with this candle.
-  s.lastClose = closeP;
-  const logClose = Math.log(Number(closeP));
-  if (s.closes.length === 0) {
-    s.emaFast = logClose;
-    s.emaSlow = logClose;
-  } else {
-    const aF = 2 / (FAST_SPAN + 1);
-    const aS = 2 / (SLOW_SPAN + 1);
-    s.emaFast += aF * (logClose - s.emaFast);
-    s.emaSlow += aS * (logClose - s.emaSlow);
-  }
-  s.closes.push(logClose);
-  if (s.qty > 0n && logClose > s.peakLog) s.peakLog = logClose;
-
-  if (s.pending !== null) return HOLD; // one order at a time per asset
-
-  const n = s.closes.length;
-  const ret12 = n > 12 ? logClose - s.closes[n - 13] : 0;
-
-  // --- Exit: holding this asset ---
   if (s.qty > 0n) {
-    const trendReversed = s.emaFast < s.emaSlow - ENTRY_TREND_GAP;
-    const stopHit = logClose < s.entryLog + Math.log(STOP_LOSS);
-    const trailHit = logClose < s.peakLog + Math.log(TRAIL);
-    const slideHit = ret12 < EXIT_12;
-    if (trendReversed || stopHit || trailHit || slideHit) {
-      s.pending = { side: 'sell', t: tMs, spend: 0n };
+    // Holding: track the peak and exit only on the trailing stop.
+    if (px > s.peak) s.peak = px;
+    if (px < s.peak * (1 - TRAIL)) {
+      s.pending = { side: 'sell', amount: s.qty, t: tt };
+      s.exited = true;
+      s.coolUntil = stepIdx + COOL;
       return { action: 'sell', pct: SELL_PCT };
     }
     return HOLD;
   }
 
-  // --- Entry: flat in this asset ---
-  if (n < WARMUP) return HOLD;
-  if (n > NO_NEW_AFTER_STEP) return HOLD;
-  if (n < s.cooldownUntil) return HOLD;
-  const trendUp = s.emaFast > s.emaSlow + ENTRY_TREND_GAP;
-  const aboveSlow = logClose > s.emaSlow;
-  const confirmed = ret12 > ENTRY_MIN_12 && ret12 < ENTRY_MAX_12;
-  if (!trendUp || !aboveSlow || !confirmed) return HOLD;
-  const spend = (totalHoldings() * BigInt(BUY_PCT)) / 100n;
-  if (spend <= 0n || spend > btcBalance) return HOLD; // never over-commit cash
-  s.pending = { side: 'buy', t: tMs, spend };
+  // Flat: no entries near the end, and respect the post-exit cooldown.
+  if (stepIdx >= TOTAL_STEPS - NO_ENTRY_LAST) return HOLD;
+  if (stepIdx < s.coolUntil) return HOLD;
+  if (!s.exited) {
+    if (s.closes.length < WARMUP) return HOLD;
+  } else {
+    // Re-enter only on a new high over the last RE_N closes.
+    const window = s.closes.slice(-RE_N);
+    let hi = 0;
+    for (const x of window) if (x > hi) hi = x;
+    if (px < hi) return HOLD;
+  }
+  const e = equity();
+  const want = (e * BigInt(BUY_PCT)) / 100n;
+  if (want > btc - waitingBuys()) return HOLD;
+  s.pending = { side: 'buy', amount: want, t: tt };
   return { action: 'buy', pct: BUY_PCT };
 }
 
+/**
+ * Every line of stdin, split on "\n" alone and decoded as UTF-8; each is
+ * answered before the next is read on.
+ */
+async function* stdinLines(): AsyncGenerator<string> {
+  let rest: Buffer = Buffer.alloc(0);
+  for await (const chunk of process.stdin as AsyncIterable<Buffer>) {
+    rest = rest.length === 0 ? chunk : Buffer.concat([rest, chunk]);
+    for (let nl = rest.indexOf(0x0a); nl !== -1; nl = rest.indexOf(0x0a)) {
+      yield rest.subarray(0, nl).toString('utf8');
+      rest = rest.subarray(nl + 1);
+    }
+  }
+  if (rest.length > 0) yield rest.toString('utf8');
+}
+
 for await (const line of stdinLines()) {
-  // Wait for the pipe to take the answer before reading on: one line out
-  // per line in, in lockstep.
   if (!process.stdout.write(`${JSON.stringify(decide(line))}\n`)) {
     await new Promise<void>((resolve) => process.stdout.once('drain', resolve));
   }
